@@ -20,7 +20,7 @@ output_dir = ''
 def eval_dual():
     global idx, output_dir, start_time
     start_time = time.time()
-
+    # 读取go2传过来图像 深度 json信息
     image_file = request.files['image']
     depth_file = request.files['depth']
     json_data = request.form['json']
@@ -56,13 +56,14 @@ def eval_dual():
     dual_sys_output = agent.step(
         image, depth, camera_pose, instruction, intrinsic=args.camera_intrinsic, look_down=look_down
     )
-    if dual_sys_output.output_action is not None and dual_sys_output.output_action == [5]:
+    if dual_sys_output.output_action is not None and dual_sys_output.output_action == [5]:# [5]低头观察
         look_down = True
         dual_sys_output = agent.step(
             image, depth, camera_pose, instruction, intrinsic=args.camera_intrinsic, look_down=look_down
         )
 
-    json_output = {}
+    json_output = {} # 返回agent计算后的动作/轨迹
+    # 轨迹和离散动作不会同时输出，服务端优先返回discrete_action
     if dual_sys_output.output_action is not None:
         json_output['discrete_action'] = dual_sys_output.output_action
     else:
@@ -85,6 +86,7 @@ if __name__ == '__main__':
     parser.add_argument("--resize_w", type=int, default=384)
     parser.add_argument("--resize_h", type=int, default=384)
     parser.add_argument("--num_history", type=int, default=8)
+    parser.add_argument("--plan_step_gap", type=int, default=4) # 补充推理间隔
     args = parser.parse_args()
 
     args.camera_intrinsic = np.array(
@@ -96,6 +98,7 @@ if __name__ == '__main__':
         np.zeros((480, 640)),
         np.eye(4),
         "hello",
+        intrinsic=args.camera_intrinsic
     )
     agent.reset()
 

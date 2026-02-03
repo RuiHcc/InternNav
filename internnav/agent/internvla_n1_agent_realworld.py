@@ -31,7 +31,7 @@ class InternVLAN1AsyncAgent:
         self.model = InternVLAN1ForCausalLM.from_pretrained(
             args.model_path,
             torch_dtype=torch.bfloat16,
-            attn_implementation="flash_attention_2",
+            attn_implementation="flash_attention_2", # 一个加速插件
             device_map={"": self.device},
         )
         self.model.eval()
@@ -42,8 +42,8 @@ class InternVLAN1AsyncAgent:
 
         self.resize_w = args.resize_w
         self.resize_h = args.resize_h
-        self.num_history = args.num_history
-        self.PLAN_STEP_GAP = args.plan_step_gap
+        self.num_history = args.num_history # 记录过去8帧图像
+        self.PLAN_STEP_GAP = args.plan_step_gap # 推理间隔
 
         prompt = "You are an autonomous navigation assistant. Your task is to <instruction>. Where should you go next to stay on track? Please output the next waypoint's coordinates in the image. Please output STOP when you have successfully completed the task."
         answer = ""
@@ -56,7 +56,7 @@ class InternVLAN1AsyncAgent:
             'you are toward the ',
             'ahead of you is ',
             'in your sight is ',
-        ]
+        ] # 引导词列表。模型在描述环境时，会从这里选词
 
         self.actions2idx = OrderedDict(
             {
@@ -128,7 +128,7 @@ class InternVLAN1AsyncAgent:
         dual_sys_output = S2Output()
         no_output_flag = self.output_action is None and self.output_latent is None
         if (self.episode_idx - self.last_s2_idx > self.PLAN_STEP_GAP) or look_down or no_output_flag:
-            self.output_action, self.output_latent, self.output_pixel = self.step_s2(
+            self.output_action, self.output_latent, self.output_pixel = self.step_s2( # s2
                 rgb, depth, pose, instruction, intrinsic, look_down
             )
             self.last_s2_idx = self.episode_idx
@@ -157,12 +157,13 @@ class InternVLAN1AsyncAgent:
                 .unsqueeze(-1)
                 .to(self.device)
             )
-            trajectories = self.step_s1(self.output_latent, rgbs, depths)
+            trajectories = self.step_s1(self.output_latent, rgbs, depths) # s1
 
             dual_sys_output.output_trajectory = traj_to_actions(trajectories, use_discrate_action=False)
 
         return dual_sys_output
 
+    # System 2 
     def step_s2(self, rgb, depth, pose, instruction, intrinsic, look_down=False):
         image = Image.fromarray(rgb).convert('RGB')
         if not look_down:
@@ -171,39 +172,42 @@ class InternVLAN1AsyncAgent:
             image.save(f"{self.save_dir}/debug_raw_{self.episode_idx: 04d}.jpg")
         else:
             image.save(f"{self.save_dir}/debug_raw_{self.episode_idx: 04d}_look_down.jpg")
-        if not look_down:
+        if not look_down: 
+            # 重置对话历史和KV缓存 
             self.conversation_history = []
             self.past_key_values = None
 
             sources = copy.deepcopy(self.conversation)
-            sources[0]["value"] = sources[0]["value"].replace('<instruction>.', instruction)
+            sources[0]["value"] = sources[0]["value"].replace('<instruction>.', instruction) # 把instruction填入prompt
             cur_images = self.rgb_list[-1:]
             if self.episode_idx == 0:
                 history_id = []
             else:
+                # 按时间均匀采样 num_history 帧
                 history_id = np.unique(np.linspace(0, self.episode_idx - 1, self.num_history, dtype=np.int32)).tolist()
                 placeholder = (DEFAULT_IMAGE_TOKEN + '\n') * len(history_id)
                 sources[0]["value"] += f' These are your historical observations: {placeholder}.'
 
             history_id = sorted(history_id)
-            self.input_images = [self.rgb_list[i] for i in history_id] + cur_images
+            self.input_images = [self.rgb_list[i] for i in history_id] + cur_images #组装：（历史帧 + 当前帧）
             input_img_id = 0
             self.episode_idx += 1
         else:
+            # look_down=True时不重置对话，把上一次LLM输出 放到历史对话中
             self.input_images.append(image)
             input_img_id = -1
             assert self.llm_output != "", "Last llm_output should not be empty when look down"
-            sources = [{"from": "human", "value": ""}, {"from": "gpt", "value": ""}]
+            sources = [{"from": "human", "value": ""}, {"from": "gpt", "value": ""}] #构造的当轮对话
             self.conversation_history.append(
                 {'role': 'assistant', 'content': [{'type': 'text', 'text': self.llm_output}]}
             )
 
-        prompt = self.conjunctions[0] + DEFAULT_IMAGE_TOKEN
+        prompt = self.conjunctions[0] + DEFAULT_IMAGE_TOKEN # prompt是一个引导短语（“you can see <image>”）
         sources[0]["value"] += f" {prompt}."
         prompt_instruction = copy.deepcopy(sources[0]["value"])
-        parts = split_and_clean(prompt_instruction)
+        parts = split_and_clean(prompt_instruction) # 拆分成文本、图像片段
 
-        content = []
+        content = [] # 拼成 content
         for i in range(len(parts)):
             if parts[i] == "<image>":
                 content.append({"type": "image", "image": self.input_images[input_img_id]})
@@ -214,7 +218,7 @@ class InternVLAN1AsyncAgent:
         self.conversation_history.append({'role': 'user', 'content': content})
 
         text = self.processor.apply_chat_template(self.conversation_history, tokenize=False, add_generation_prompt=True)
-
+        # 生成输入 喂给模型
         inputs = self.processor(text=[text], images=self.input_images, return_tensors="pt").to(self.device)
         t0 = time.time()
         with torch.no_grad():
@@ -230,14 +234,17 @@ class InternVLAN1AsyncAgent:
         output_ids = outputs.sequences
 
         t1 = time.time()
+        # model.generate(...) 输出文本，解码成 self.llm_output 
         self.llm_output = self.processor.tokenizer.decode(
             output_ids[0][inputs.input_ids.shape[1] :], skip_special_tokens=True
         )
         with open(f"{self.save_dir}/llm_output_{self.episode_idx: 04d}.txt", 'w') as f:
             f.write(self.llm_output)
+
         self.last_output_ids = copy.deepcopy(output_ids[0])
         self.past_key_values = copy.deepcopy(outputs.past_key_values)
         print(f"output {self.episode_idx}  {self.llm_output} cost: {t1 - t0}s")
+        # 若输出里包含数字，则解析为像素坐标 pixel_goal
         if bool(re.search(r'\d', self.llm_output)):
             coord = [int(c) for c in re.findall(r'\d+', self.llm_output)]
             pixel_goal = [int(coord[1]), int(coord[0])]
@@ -246,12 +253,14 @@ class InternVLAN1AsyncAgent:
             t0 = time.time()
             with torch.no_grad():
                 traj_latents = self.model.generate_latents(output_ids, pixel_values, image_grid_thw)
-                return None, traj_latents, pixel_goal
-
+                return None, traj_latents, pixel_goal # 返回轨迹隐状态和像素目标
+        # 不含数字，则解析为动作序列action_seq
         else:
             action_seq = self.parse_actions(self.llm_output)
             return action_seq, None, None
 
+    # System 1
     def step_s1(self, latent, rgb, depth):
-        all_trajs = self.model.generate_traj(latent, rgb, depth)
+        with torch.no_grad(): # 否则会爆显存
+            all_trajs = self.model.generate_traj(latent, rgb, depth)
         return all_trajs
